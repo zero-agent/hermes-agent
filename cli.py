@@ -158,6 +158,11 @@ def load_cli_config() -> Dict[str, Any]:
             "singularity_image": "docker://nikolaik/python-nodejs:python3.11-nodejs20",
             "modal_image": "nikolaik/python-nodejs:python3.11-nodejs20",
             "daytona_image": "nikolaik/python-nodejs:python3.11-nodejs20",
+            "windows_sandbox_mode": "workspace-write",
+            "windows_sandbox_setup": "explicit",
+            "windows_sandbox_network": False,
+            "windows_sandbox_bin_dir": "",
+            "windows_sandbox_writable_roots": [],
             "docker_volumes": [],  # host:container volume mounts for Docker backend
             "docker_mount_cwd_to_workspace": False,  # explicit opt-in only; default off for sandbox isolation
         },
@@ -340,6 +345,11 @@ def load_cli_config() -> Dict[str, Any]:
         "singularity_image": "TERMINAL_SINGULARITY_IMAGE",
         "modal_image": "TERMINAL_MODAL_IMAGE",
         "daytona_image": "TERMINAL_DAYTONA_IMAGE",
+        "windows_sandbox_mode": "TERMINAL_WINDOWS_SANDBOX_MODE",
+        "windows_sandbox_setup": "TERMINAL_WINDOWS_SANDBOX_SETUP",
+        "windows_sandbox_network": "TERMINAL_WINDOWS_SANDBOX_NETWORK",
+        "windows_sandbox_bin_dir": "TERMINAL_WINDOWS_SANDBOX_BIN_DIR",
+        "windows_sandbox_writable_roots": "TERMINAL_WINDOWS_SANDBOX_WRITABLE_ROOTS",
         # SSH config
         "ssh_host": "TERMINAL_SSH_HOST",
         "ssh_user": "TERMINAL_SSH_USER",

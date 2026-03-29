@@ -1967,6 +1967,70 @@ def setup_tts(config: dict):
 # =============================================================================
 
 
+def _configure_windows_sandbox_backend(config: dict):
+    """Configure the Windows sandbox backend."""
+    import json as _json
+    from hermes_cli.config import get_hermes_bin_dir
+    from tools.environments.windows_sandbox import (
+        find_setup_helper_executable,
+        find_wrapper_executable,
+    )
+
+    terminal_config = config.setdefault("terminal", {})
+
+    print_success("Terminal backend: Windows Sandbox")
+    print_info("Windows-native isolated execution through the Hermes wrapper.")
+    print_info("This backend is explicit-setup only and foreground-only in the first release.")
+    print_info("Background execution, PTY mode, and custom network settings are not available yet.")
+
+    print()
+    print_info("Working directory for messaging sessions:")
+    print_info("  When using Hermes via Telegram/Discord, this is where")
+    print_info("  the agent starts. CLI mode always starts in the current directory.")
+    current_cwd = terminal_config.get("cwd", "")
+    cwd = prompt("  Messaging working directory", current_cwd or str(Path.home()))
+    if cwd:
+        terminal_config["cwd"] = cwd
+
+    current_mode = terminal_config.get("windows_sandbox_mode", "workspace-write")
+    mode_choices = [
+        "workspace-write - allow writes in the workspace path only",
+        "read-only - block writes from sandboxed commands",
+    ]
+    default_mode_idx = 0 if current_mode == "workspace-write" else 1
+    selected_mode = "workspace-write" if prompt_choice(
+        "Select Windows sandbox mode:", mode_choices, default_mode_idx,
+    ) == 0 else "read-only"
+
+    terminal_config["windows_sandbox_mode"] = selected_mode
+    terminal_config["windows_sandbox_setup"] = "explicit"
+    terminal_config["windows_sandbox_network"] = False
+    terminal_config["windows_sandbox_bin_dir"] = ""
+    terminal_config["windows_sandbox_writable_roots"] = []
+
+    save_env_value("TERMINAL_WINDOWS_SANDBOX_MODE", selected_mode)
+    save_env_value("TERMINAL_WINDOWS_SANDBOX_SETUP", "explicit")
+    save_env_value("TERMINAL_WINDOWS_SANDBOX_NETWORK", "false")
+    save_env_value("TERMINAL_WINDOWS_SANDBOX_BIN_DIR", "")
+    save_env_value("TERMINAL_WINDOWS_SANDBOX_WRITABLE_ROOTS", _json.dumps([]))
+
+    helper_dir = get_hermes_bin_dir()
+    wrapper = find_wrapper_executable(str(helper_dir))
+    setup_helper = find_setup_helper_executable(str(helper_dir), wrapper_path=wrapper)
+
+    print()
+    print_info(f"Supported helper location: {helper_dir}")
+    if wrapper and setup_helper:
+        print_success("Windows sandbox helper binaries are already present.")
+    else:
+        print_warning("Windows sandbox helper binaries are not present yet.")
+        print_info("Run scripts/install.ps1 to build the wrapper and install the setup helper.")
+
+    print_info("Rust/Cargo are required to build the wrapper; not required to run it.")
+    print()
+    print_info("After provisioning, run the sandbox setup flow before executing commands.")
+
+
 def setup_terminal_backend(config: dict):
     """Configure the terminal execution backend."""
     import platform as _platform
@@ -1979,6 +2043,13 @@ def setup_terminal_backend(config: dict):
 
     current_backend = config.get("terminal", {}).get("backend", "local")
     is_linux = _platform.system() == "Linux"
+    is_windows = _platform.system() == "Windows"
+    windows_sandbox_ok = is_windows and _platform.machine().strip().lower() in {"amd64", "x86_64"}
+
+    if is_windows and not windows_sandbox_ok:
+        print_info("Windows Sandbox backend is only available on x64 Windows hosts.")
+    if current_backend == "windows-sandbox" and not windows_sandbox_ok:
+        print_warning("Current backend 'windows-sandbox' is not supported on this architecture.")
 
     # Build backend choices with descriptions
     terminal_choices = [
@@ -1996,6 +2067,12 @@ def setup_terminal_backend(config: dict):
         terminal_choices.append("Singularity/Apptainer - HPC-friendly container")
         idx_to_backend[next_idx] = "singularity"
         backend_to_idx["singularity"] = next_idx
+        next_idx += 1
+
+    if windows_sandbox_ok:
+        terminal_choices.append("Windows Sandbox - native Windows isolated execution")
+        idx_to_backend[next_idx] = "windows-sandbox"
+        backend_to_idx["windows-sandbox"] = next_idx
         next_idx += 1
 
     # Add keep current option
@@ -2259,6 +2336,9 @@ def setup_terminal_backend(config: dict):
             else:
                 print_warning(f"  SSH connection failed: {result.stderr.strip()}")
                 print_info("  Check your SSH key and host settings.")
+
+    elif selected_backend == "windows-sandbox":
+        _configure_windows_sandbox_backend(config)
 
     # Sync terminal backend to .env so terminal_tool picks it up directly.
     # config.yaml is the source of truth, but terminal_tool reads TERMINAL_ENV.

@@ -5,16 +5,49 @@ without risk of circular imports.
 """
 
 import os
+import platform
 from pathlib import Path
+
+_IS_WINDOWS = platform.system() == "Windows"
+
+
+def _default_hermes_home() -> Path:
+    """Return the platform-appropriate default Hermes home path.
+
+    On Windows, uses ``%LOCALAPPDATA%\\hermes`` (falls back to ``~/.hermes``).
+    On all other platforms, uses ``~/.hermes``.
+    """
+    if _IS_WINDOWS:
+        local_appdata = os.getenv("LOCALAPPDATA")
+        if local_appdata:
+            return Path(local_appdata) / "hermes"
+    return Path.home() / ".hermes"
 
 
 def get_hermes_home() -> Path:
-    """Return the Hermes home directory (default: ~/.hermes).
+    """Return the Hermes home directory.
 
-    Reads HERMES_HOME env var, falls back to ~/.hermes.
+    Reads HERMES_HOME env var, falls back to the platform default.
     This is the single source of truth — all other copies should import this.
     """
-    return Path(os.getenv("HERMES_HOME", Path.home() / ".hermes"))
+    hermes_home = os.getenv("HERMES_HOME")
+    if hermes_home:
+        return Path(hermes_home)
+    return _default_hermes_home()
+
+
+def ensure_process_hermes_home_env() -> Path:
+    """Set HERMES_HOME in os.environ when it is not already configured.
+
+    Call this at process startup (CLI, gateway, agent) so that every module
+    sees a consistent value.  Returns the resolved path.
+    """
+    hermes_home = os.getenv("HERMES_HOME")
+    if hermes_home:
+        return Path(hermes_home)
+    default = _default_hermes_home()
+    os.environ["HERMES_HOME"] = str(default)
+    return default
 
 
 def get_hermes_dir(new_subpath: str, old_name: str) -> Path:

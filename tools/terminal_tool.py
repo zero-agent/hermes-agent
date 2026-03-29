@@ -363,6 +363,11 @@ from tools.environments.singularity import SingularityEnvironment as _Singularit
 from tools.environments.ssh import SSHEnvironment as _SSHEnvironment
 from tools.environments.docker import DockerEnvironment as _DockerEnvironment
 from tools.environments.modal import ModalEnvironment as _ModalEnvironment
+from tools.environments.windows_sandbox import (
+    WindowsSandboxEnvironment as _WindowsSandboxEnvironment,
+    find_setup_helper_executable as _find_windows_sandbox_setup_helper,
+    find_wrapper_executable as _find_windows_sandbox_wrapper,
+)
 
 
 # Tool description for LLM
@@ -460,7 +465,7 @@ def _get_env_config() -> Dict[str, Any]:
     # Default cwd: local uses the host's current directory, everything
     # else starts in the user's home (~ resolves to whatever account
     # is running inside the container/remote).
-    if env_type == "local":
+    if env_type in ("local", "windows-sandbox"):
         default_cwd = os.getcwd()
     elif env_type == "ssh":
         default_cwd = "~"
@@ -524,19 +529,28 @@ def _get_env_config() -> Dict[str, Any]:
         "container_disk": _parse_env_var("TERMINAL_CONTAINER_DISK", "51200"),        # MB (default 50GB)
         "container_persistent": os.getenv("TERMINAL_CONTAINER_PERSISTENT", "true").lower() in ("true", "1", "yes"),
         "docker_volumes": _parse_env_var("TERMINAL_DOCKER_VOLUMES", "[]", json.loads, "valid JSON"),
+        # Windows sandbox config
+        "windows_sandbox_mode": os.getenv("TERMINAL_WINDOWS_SANDBOX_MODE", "workspace-write"),
+        "windows_sandbox_setup": os.getenv("TERMINAL_WINDOWS_SANDBOX_SETUP", "explicit"),
+        "windows_sandbox_network": os.getenv("TERMINAL_WINDOWS_SANDBOX_NETWORK", "false").lower() in ("true", "1", "yes"),
+        "windows_sandbox_bin_dir": os.getenv("TERMINAL_WINDOWS_SANDBOX_BIN_DIR", ""),
+        "windows_sandbox_writable_roots": _parse_env_var(
+            "TERMINAL_WINDOWS_SANDBOX_WRITABLE_ROOTS", "[]", json.loads, "valid JSON",
+        ),
     }
 
 
 def _create_environment(env_type: str, image: str, cwd: str, timeout: int,
                         ssh_config: dict = None, container_config: dict = None,
                         local_config: dict = None,
+                        windows_sandbox_config: dict = None,
                         task_id: str = "default",
                         host_cwd: str = None):
     """
     Create an execution environment for sandboxed command execution.
     
     Args:
-        env_type: One of "local", "docker", "singularity", "modal", "daytona", "ssh"
+        env_type: One of "local", "windows-sandbox", "docker", "singularity", "modal", "daytona", "ssh"
         image: Docker/Singularity/Modal image name (ignored for local/ssh)
         cwd: Working directory
         timeout: Default command timeout
@@ -560,6 +574,17 @@ def _create_environment(env_type: str, image: str, cwd: str, timeout: int,
         lc = local_config or {}
         return _LocalEnvironment(cwd=cwd, timeout=timeout,
                                  persistent=lc.get("persistent", False))
+
+    elif env_type == "windows-sandbox":
+        wc = windows_sandbox_config or {}
+        return _WindowsSandboxEnvironment(
+            cwd=cwd,
+            timeout=timeout,
+            mode=wc.get("mode", "workspace-write"),
+            network_enabled=wc.get("network_enabled", False),
+            writable_roots=wc.get("writable_roots", []),
+            bin_dir=wc.get("bin_dir", ""),
+        )
     
     elif env_type == "docker":
         return _DockerEnvironment(
@@ -883,6 +908,23 @@ def terminal_tool(
         config = _get_env_config()
         env_type = config["env_type"]
 
+        # Windows Sandbox: reject unsupported modes early
+        if env_type == "windows-sandbox":
+            if background:
+                return json.dumps({
+                    "output": "",
+                    "exit_code": -1,
+                    "error": "windows-sandbox backend does not support background execution",
+                    "status": "error",
+                }, ensure_ascii=False)
+            if pty:
+                return json.dumps({
+                    "output": "",
+                    "exit_code": -1,
+                    "error": "windows-sandbox backend does not support PTY mode",
+                    "status": "error",
+                }, ensure_ascii=False)
+
         # Use task_id for environment isolation
         effective_task_id = task_id or "default"
 
@@ -968,6 +1010,15 @@ def terminal_tool(
                                 "persistent": config.get("local_persistent", False),
                             }
 
+                        ws_config = None
+                        if env_type == "windows-sandbox":
+                            ws_config = {
+                                "mode": config.get("windows_sandbox_mode", "workspace-write"),
+                                "network_enabled": config.get("windows_sandbox_network", False),
+                                "writable_roots": config.get("windows_sandbox_writable_roots", []),
+                                "bin_dir": config.get("windows_sandbox_bin_dir", ""),
+                            }
+
                         new_env = _create_environment(
                             env_type=env_type,
                             image=image,
@@ -976,6 +1027,7 @@ def terminal_tool(
                             ssh_config=ssh_config,
                             container_config=container_config,
                             local_config=local_config,
+                            windows_sandbox_config=ws_config,
                             task_id=effective_task_id,
                             host_cwd=config.get("host_cwd"),
                         )
@@ -1236,10 +1288,38 @@ def check_terminal_requirements() -> bool:
             from daytona import Daytona  # noqa: F401 — SDK presence check
             return os.getenv("DAYTONA_API_KEY") is not None
 
+        elif env_type == "windows-sandbox":
+            if platform.system() != "Windows":
+                logger.error("windows-sandbox backend is only supported on Windows hosts")
+                return False
+            arch = platform.machine().strip().lower()
+            if arch not in ("amd64", "x86_64"):
+                logger.error(
+                    "windows-sandbox backend is only supported on x64 Windows hosts (got %s)",
+                    arch,
+                )
+                return False
+            bin_dir = config.get("windows_sandbox_bin_dir", "") or None
+            wrapper = _find_windows_sandbox_wrapper(bin_dir)
+            if not wrapper:
+                logger.error(
+                    "windows-sandbox wrapper executable not found. "
+                    "Run scripts/install.ps1 to provision it."
+                )
+                return False
+            setup_helper = _find_windows_sandbox_setup_helper(bin_dir, wrapper_path=wrapper)
+            if not setup_helper:
+                logger.error(
+                    "windows-sandbox setup helper executable not found. "
+                    "Run scripts/install.ps1 to provision it."
+                )
+                return False
+            return True
+
         else:
             logger.error(
-                "Unknown TERMINAL_ENV '%s'. Use one of: local, docker, singularity, "
-                "modal, daytona, ssh.",
+                "Unknown TERMINAL_ENV '%s'. Use one of: local, windows-sandbox, docker, "
+                "singularity, modal, daytona, ssh.",
                 env_type,
             )
             return False

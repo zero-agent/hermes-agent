@@ -76,8 +76,116 @@ def managed_error(action: str = "modify configuration"):
 # Config paths
 # =============================================================================
 
-# Re-export from hermes_constants — canonical definition lives there.
-from hermes_constants import get_hermes_home  # noqa: F811,E402
+# Re-export from hermes_constants — canonical definitions live there.
+from hermes_constants import get_hermes_home, ensure_process_hermes_home_env  # noqa: F811,E402
+from hermes_constants import _default_hermes_home, _IS_WINDOWS as _CONSTANTS_IS_WINDOWS  # noqa: E402
+
+# ---- Windows legacy state detection ----
+_LEGACY_WINDOWS_MARKERS = (
+    "config.yaml", ".env", "auth.json", "state.db", "SOUL.md",
+    "sessions", "logs", "memories", "cron", "skills", "sandboxes", "whatsapp",
+)
+_legacy_windows_home_warning_emitted = False
+
+
+def get_hermes_bin_dir() -> Path:
+    """Return the Hermes bin directory under HERMES_HOME."""
+    return get_hermes_home() / "bin"
+
+
+def get_windows_sandbox_root() -> Path:
+    """Return the windows-sandbox state root under HERMES_HOME."""
+    return get_hermes_home() / "sandboxes" / "windows-sandbox"
+
+
+def get_windows_sandbox_codex_home() -> Path:
+    """Return the Codex helper/state root used by windows-sandbox."""
+    return get_windows_sandbox_root() / "codex-home"
+
+
+def detect_legacy_windows_hermes_state() -> tuple:
+    """Detect unsupported legacy Windows Hermes state under ~/.hermes.
+
+    Returns (legacy_path, marker_list) or (None, []) when not applicable.
+    """
+    if not _CONSTANTS_IS_WINDOWS:
+        return None, []
+
+    current_home = get_hermes_home()
+    legacy_home = Path.home() / ".hermes"
+    try:
+        if current_home.resolve() == legacy_home.resolve():
+            return None, []
+    except OSError:
+        if os.path.normcase(str(current_home)) == os.path.normcase(str(legacy_home)):
+            return None, []
+    if not legacy_home.exists():
+        return None, []
+
+    markers = [name for name in _LEGACY_WINDOWS_MARKERS if (legacy_home / name).exists()]
+    if not markers:
+        return None, []
+    return legacy_home, markers
+
+
+def format_legacy_windows_hermes_state_message(
+    *, follow_up_command: str | None = None
+) -> str | None:
+    """Return a hard-cutover warning when legacy Windows Hermes state is detected."""
+    legacy_home, markers = detect_legacy_windows_hermes_state()
+    if legacy_home is None:
+        return None
+
+    current_home = get_hermes_home()
+    marker_preview = ", ".join(markers[:4])
+    if len(markers) > 4:
+        marker_preview = f"{marker_preview}, +{len(markers) - 4} more"
+
+    lines = [
+        "Legacy Windows Hermes state detected.",
+        f"  Unsupported legacy path: {legacy_home}",
+        f"  Current Hermes home:     {current_home}",
+        "  Hermes now uses the current path on Windows and will not read the legacy path.",
+    ]
+    if marker_preview:
+        lines.append(f"  Detected legacy items:   {marker_preview}")
+    lines.append("  Move the state manually if you want to keep it.")
+    if follow_up_command:
+        lines.append(f"  After moving it, rerun:   {follow_up_command}")
+    return "\n".join(lines)
+
+
+def warn_legacy_windows_hermes_state(*, follow_up_command: str | None = None) -> bool:
+    """Print the hard-cutover warning once per process when legacy Windows state exists."""
+    global _legacy_windows_home_warning_emitted
+    message = format_legacy_windows_hermes_state_message(follow_up_command=follow_up_command)
+    if not message or _legacy_windows_home_warning_emitted:
+        return False
+    print()
+    print(color("⚠ Legacy Windows Hermes state detected", Colors.YELLOW, Colors.BOLD))
+    print(color(message, Colors.YELLOW))
+    print()
+    _legacy_windows_home_warning_emitted = True
+    return True
+
+
+def probe_writable_directory(path: Path, *, create: bool = False) -> tuple:
+    """Check whether a directory is writable by creating and deleting a probe file."""
+    directory = Path(path)
+    try:
+        if create:
+            directory.mkdir(parents=True, exist_ok=True)
+        elif not directory.exists():
+            return False, "directory does not exist"
+        if not directory.is_dir():
+            return False, "path is not a directory"
+        probe = directory / f".hermes-write-probe-{os.getpid()}"
+        probe.write_text("probe", encoding="utf-8")
+        probe.unlink()
+        return True, ""
+    except Exception as exc:
+        return False, str(exc)
+
 
 def get_config_path() -> Path:
     """Get the main config file path."""
@@ -118,11 +226,12 @@ def _ensure_default_soul_md(home: Path) -> None:
 
 
 def ensure_hermes_home():
-    """Ensure ~/.hermes directory structure exists with secure permissions."""
+    """Ensure HERMES_HOME directory structure exists with secure permissions."""
+    ensure_process_hermes_home_env()
     home = get_hermes_home()
     home.mkdir(parents=True, exist_ok=True)
     _secure_dir(home)
-    for subdir in ("cron", "sessions", "logs", "memories"):
+    for subdir in ("bin", "cron", "sessions", "logs", "memories"):
         d = home / subdir
         d.mkdir(parents=True, exist_ok=True)
         _secure_dir(d)
@@ -159,7 +268,12 @@ DEFAULT_CONFIG = {
         "singularity_image": "docker://nikolaik/python-nodejs:python3.11-nodejs20",
         "modal_image": "nikolaik/python-nodejs:python3.11-nodejs20",
         "daytona_image": "nikolaik/python-nodejs:python3.11-nodejs20",
-        # Container resource limits (docker, singularity, modal, daytona — ignored for local/ssh)
+        "windows_sandbox_mode": "workspace-write",
+        "windows_sandbox_setup": "explicit",
+        "windows_sandbox_network": False,
+        "windows_sandbox_bin_dir": "",
+        "windows_sandbox_writable_roots": [],
+        # Container resource limits (docker, singularity, modal, daytona — ignored for local/ssh/windows-sandbox)
         "container_cpu": 1,
         "container_memory": 5120,       # MB (default 5GB)
         "container_disk": 51200,        # MB (default 50GB)
@@ -1762,6 +1876,12 @@ def show_config():
         ssh_user = get_env_value('TERMINAL_SSH_USER')
         print(f"  SSH host:     {ssh_host or '(not set)'}")
         print(f"  SSH user:     {ssh_user or '(not set)'}")
+    elif terminal.get('backend') == 'windows-sandbox':
+        helper_dir = terminal.get('windows_sandbox_bin_dir') or str(get_hermes_bin_dir())
+        print(f"  Mode:         {terminal.get('windows_sandbox_mode', 'workspace-write')}")
+        print(f"  Setup:        {terminal.get('windows_sandbox_setup', 'explicit')}")
+        print(f"  Network:      {'on' if terminal.get('windows_sandbox_network', False) else 'off'}")
+        print(f"  Helper dir:   {helper_dir}")
     
     # Timezone
     print()
